@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Hyderabad Water Risk Map</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+
+<style>
+html, body { height:100%; margin:0; font-family:system-ui; }
+#map { height:100%; width:100%; }
+
+/* Search */
+.search-box {
+  position:absolute;
+  top:14px;
+  left:50%;
+  transform:translateX(-50%);
+  z-index:5000;
+  width:420px;
+}
+.search-box input {
+  width:100%;
+  padding:12px 14px;
+  border-radius:10px;
+  border:1px solid #ccc;
+  box-shadow:0 6px 22px rgba(0,0,0,.25);
+  font-size:15px;
+}
+
+/* Layers */
+.layers-box {
+  position:absolute;
+  top:74px;
+  left:50%;
+  transform:translateX(-50%);
+  z-index:5000;
+  background:#fff;
+  padding:10px 14px;
+  border-radius:10px;
+  box-shadow:0 6px 22px rgba(0,0,0,.25);
+  font-size:14px;
+}
+
+/* Result */
+.result-box {
+  position:absolute;
+  bottom:20px;
+  left:20px;
+  z-index:5000;
+  background:#fff;
+  padding:14px 16px;
+  border-radius:12px;
+  box-shadow:0 8px 28px rgba(0,0,0,.25);
+  font-size:14px;
+  min-width:260px;
+}
+</style>
+</head>
+
+<body>
+
+<div id="map"></div>
+
+<div class="search-box">
+  <input id="searchInput" placeholder="Search locality / area / landmark"/>
+</div>
+
+<div class="layers-box">
+  <label><input type="checkbox" id="lakesToggle" checked> Lakes</label>
+  <label><input type="checkbox" id="nalasToggle" checked> Nalas</label>
+  <label><input type="checkbox" id="canalsToggle"> Canals</label>
+</div>
+
+<div class="result-box" id="result">
+Click on map or search a place.
+</div>
+
+<!-- Leaflet -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<!-- FULL Turf v6 bundle (polygonToLine REQUIRED) -->
+<script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+
+<!-- toGeoJSON -->
+<script src="https://unpkg.com/@tmcw/togeojson@5.6.0/dist/togeojson.umd.js"></script>
+
+<script>
+/* ================= MAP ================= */
+const map = L.map("map").setView([17.385, 78.4867], 11);
+
+/* Base maps */
+const normalMap = L.tileLayer(
+  "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+  { maxZoom:19 }
+).addTo(map);
+
+const satelliteMap = L.tileLayer(
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  { maxZoom:19 }
+);
+
+L.control.layers(
+  { "Normal": normalMap, "Satellite": satelliteMap },
+  null
+).addTo(map);
+
+/* ================= LAYERS ================= */
+const lakesLayer = L.geoJSON(null, {
+  style:{ color:"#2563eb", weight:2, fillOpacity:0.4 }
+});
+const nalasLayer = L.geoJSON(null, {
+  style:{ color:"#dc2626", weight:2 }
+});
+const canalsLayer = L.geoJSON(null, {
+  style:{ color:"#6b7280", weight:1 }
+});
+
+/* ================= LOAD KML ================= */
+let waterPolygons = [];
+
+function loadKML(file, layer, cb) {
+  fetch(file)
+    .then(r => r.text())
+    .then(text => {
+      const kml = new DOMParser().parseFromString(text,"text/xml");
+      const geojson = toGeoJSON.kml(kml);
+      layer.addData(geojson);
+      cb && cb(geojson);
+    });
+}
+
+loadKML("lakes.kml", lakesLayer, gj => {
+  gj.features.forEach(f => waterPolygons.push(f));
+});
+loadKML("nalas.kml", nalasLayer);
+loadKML("canals.kml", canalsLayer);
+
+lakesLayer.addTo(map);
+nalasLayer.addTo(map);
+
+/* ================= TOGGLES ================= */
+lakesToggle.onchange = e =>
+  e.target.checked ? lakesLayer.addTo(map) : map.removeLayer(lakesLayer);
+
+nalasToggle.onchange = e =>
+  e.target.checked ? nalasLayer.addTo(map) : map.removeLayer(nalasLayer);
+
+canalsToggle.onchange = e =>
+  e.target.checked ? canalsLayer.addTo(map) : map.removeLayer(canalsLayer);
+
+/* ================= SEARCH ================= */
+const input = document.getElementById("searchInput");
+let debounce = null;
+
+input.addEventListener("input", () => {
+  clearTimeout(debounce);
+  debounce = setTimeout(() => {
+    if (!input.value.trim()) return;
+    fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(input.value)}&limit=1`)
+      .then(r => r.json())
+      .then(d => {
+        if (!d.features.length) return;
+        const [lng, lat] = d.features[0].geometry.coordinates;
+        handlePoint({ lat, lng });
+      });
+  }, 400);
+});
+
+/* ================= CLICK ================= */
+let marker = null;
+map.on("click", e => handlePoint(e.latlng));
+
+function handlePoint(latlng) {
+  if (marker) map.removeLayer(marker);
+  marker = L.marker(latlng).addTo(map);
+  map.setView(latlng, 15);
+  runPointCheck(latlng);
+}
+
+/* ======================================
+   CHECK POINT LOGIC (SOLID, FIXED)
+====================================== */
+function runPointCheck(latlng) {
+  if (!waterPolygons.length) return;
+
+  const p = turf.point([latlng.lng, latlng.lat]);
+  let inside = false;
+  let minDist = Infinity;
+
+  waterPolygons.forEach(wb => {
+
+    // Inside check
+    if (turf.booleanPointInPolygon(p, wb)) {
+      inside = true;
+      minDist = 0;
+      return;
+    }
+
+    // polygon → line (can be FeatureCollection)
+    const lineResult = turf.polygonToLine(wb);
+
+    if (lineResult.type === "FeatureCollection") {
+      lineResult.features.forEach(f => {
+        const d = turf.pointToLineDistance(p, f, { units:"meters" });
+        if (!isNaN(d)) minDist = Math.min(minDist, d);
+      });
+    } else {
+      const d = turf.pointToLineDistance(p, lineResult, { units:"meters" });
+      if (!isNaN(d)) minDist = Math.min(minDist, d);
+    }
+  });
+
+  let msg;
+  if (inside) {
+    msg = "🚨 ENCROACHMENT: Inside waterbody (0 m)";
+  } else if (isFinite(minDist)) {
+    msg = `Nearest water: <b>${minDist.toFixed(2)} m</b>`;
+  } else {
+    msg = "⚠️ Distance calculation failed (geometry issue)";
+  }
+
+  document.getElementById("result").innerHTML = msg;
+}
+</script>
+
+</body>
+</html>
